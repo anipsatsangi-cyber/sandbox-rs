@@ -132,6 +132,11 @@ fn resolve_program_path(
 }
 
 /// Result of process execution
+///
+/// NOTE on the streaming path: `execute_with_stream` returns a *placeholder*
+/// result (`exit_status: 0`, `exec_time_ms: 0`) immediately, while the real
+/// status arrives via the `ProcessStream`'s `StreamChunk::Exit` chunk.
+/// Consumers must never read those placeholder values as final.
 #[derive(Debug, Clone)]
 pub struct ProcessResult {
     /// Process ID
@@ -331,13 +336,13 @@ impl ProcessExecutor {
         )?;
 
         let start = std::time::Instant::now();
-        let status = wait_for_child(child_pid)?;
+        let (status, signal) = wait_for_child_detailed(child_pid)?;
         let exec_time_ms = start.elapsed().as_millis() as u64;
 
         Ok(ProcessResult {
             pid: child_pid,
             exit_status: status,
-            signal: None,
+            signal,
             exec_time_ms,
         })
     }
@@ -400,12 +405,18 @@ impl ProcessExecutor {
             SandboxError::Io(std::io::Error::other(format!("spawn reader failed: {}", e)))
         })?;
 
-        thread::spawn(move || match wait_for_child(child_pid) {
-            Ok(status) => {
-                let _ = stream_writer.send_exit(status, None);
+        thread::spawn(move || match wait_for_child_detailed(child_pid) {
+            Ok((exit_code, signal)) => {
+                let _ = stream_writer.send_exit(exit_code, signal);
             }
-            Err(_) => {
-                let _ = stream_writer.send_exit(1, None);
+            Err(e) => {
+                // A wait failure is NOT "the command exited 1": it means the
+                // runner could not determine the child's status at all (e.g.
+                // waitpid failing after a crash or resource exhaustion).
+                // Report the distinguished no-status sentinel (-1) and log
+                // the cause instead of masking the failure as exit 1.
+                eprintln!("[sandbox-rs] waitpid failed after exec: {}", e);
+                let _ = stream_writer.send_exit(-1, None);
             }
         });
 
@@ -581,20 +592,30 @@ impl ProcessExecutor {
     }
 }
 
-/// Wait for child process and get exit status
-fn wait_for_child(pid: Pid) -> Result<i32> {
+/// Wait for child process and get the detailed exit status.
+///
+/// Returns `(exit_code, signal)`. Deaths by signal are reported both ways:
+/// `exit_code` uses the POSIX convention (128 + signal, so an OOM kill
+/// reads 137) and `signal` carries the raw signal number (e.g. `Some(9)`).
+fn wait_for_child_detailed(pid: Pid) -> Result<(i32, Option<i32>)> {
     use nix::sys::wait::{WaitStatus, waitpid};
 
     loop {
         match waitpid(pid, None) {
-            Ok(WaitStatus::Exited(_, status)) => return Ok(status),
+            Ok(WaitStatus::Exited(_, status)) => return Ok((status, None)),
             Ok(WaitStatus::Signaled(_, signal, _)) => {
-                return Ok(128 + signal as i32);
+                let sig = signal as i32;
+                return Ok((128 + sig, Some(sig)));
             }
             Ok(_) => continue,
             Err(e) => return Err(SandboxError::Syscall(format!("waitpid failed: {}", e))),
         }
     }
+}
+
+/// Wait for child process and get exit status
+fn wait_for_child(pid: Pid) -> Result<i32> {
+    wait_for_child_detailed(pid).map(|(code, _signal)| code)
 }
 
 #[cfg(test)]
@@ -772,6 +793,22 @@ mod tests {
             Ok(ForkResult::Parent { child }) => {
                 let status = wait_for_child(child).unwrap();
                 assert!(status > 0);
+            }
+            Err(e) => panic!("fork failed: {}", e),
+        }
+    }
+
+    #[test]
+    fn wait_for_child_detailed_reports_signal_and_code() {
+        match unsafe { fork() } {
+            Ok(ForkResult::Child) => {
+                unsafe { libc::raise(libc::SIGTERM) };
+                std::process::exit(1);
+            }
+            Ok(ForkResult::Parent { child }) => {
+                let (code, signal) = wait_for_child_detailed(child).unwrap();
+                assert_eq!(code, 128 + libc::SIGTERM);
+                assert_eq!(signal, Some(libc::SIGTERM as i32));
             }
             Err(e) => panic!("fork failed: {}", e),
         }

@@ -176,6 +176,38 @@ impl Cgroup {
         Ok(0)
     }
 
+    /// Read the cgroup v2 `oom_kill` counter from `memory.events`.
+    ///
+    /// The counter is cumulative for the lifetime of the cgroup, so callers
+    /// that want "did an OOM kill happen during THIS run" should take a
+    /// baseline before exec and compare after. An error means the file could
+    /// not be read (kernel too old, cgroup already removed) — callers should
+    /// treat that as "unknown", not as zero.
+    pub fn get_oom_kills(&self) -> Result<u64> {
+        let events_file = self.path.join("memory.events");
+        let content = fs::read_to_string(&events_file).map_err(|e| {
+            SandboxError::Cgroup(format!(
+                "Failed to read {}: {}",
+                events_file.display(),
+                e
+            ))
+        })?;
+        for line in content.lines() {
+            if line.starts_with("oom_kill") {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    return parts[1].parse::<u64>().map_err(|e| {
+                        SandboxError::Cgroup(format!(
+                            "Failed to parse oom_kill counter: {}",
+                            e
+                        ))
+                    });
+                }
+            }
+        }
+        Ok(0)
+    }
+
     pub fn exists(&self) -> bool {
         self.path.exists()
     }
@@ -329,5 +361,32 @@ mod tests {
         let cgroup = Cgroup::for_testing(path);
         assert_eq!(cgroup.get_memory_usage().unwrap(), 4096);
         assert_eq!(cgroup.get_cpu_usage().unwrap(), 900);
+    }
+
+    #[test]
+    fn test_cgroup_oom_kill_reader_parses_counter() {
+        let (_tmp, path) = prepare_cgroup_dir();
+        fs::write(
+            path.join("memory.events"),
+            "anon 0\nfile 0\nom 2\noom_kill 3\n",
+        )
+        .unwrap();
+        let cgroup = Cgroup::for_testing(path);
+        assert_eq!(cgroup.get_oom_kills().unwrap(), 3);
+    }
+
+    #[test]
+    fn test_cgroup_oom_kill_reader_zero_when_no_kills() {
+        let (_tmp, path) = prepare_cgroup_dir();
+        fs::write(path.join("memory.events"), "anon 0\nfile 0\nom 0\noom_kill 0\n").unwrap();
+        let cgroup = Cgroup::for_testing(path);
+        assert_eq!(cgroup.get_oom_kills().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_cgroup_oom_kill_reader_errors_when_file_missing() {
+        let (_tmp, path) = prepare_cgroup_dir();
+        let cgroup = Cgroup::for_testing(path);
+        assert!(cgroup.get_oom_kills().is_err());
     }
 }
