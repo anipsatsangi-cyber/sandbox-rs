@@ -325,6 +325,18 @@ impl Sandbox {
         self.pid.is_some()
     }
 
+    /// Host pid of the process tree this sandbox started (`None` before a run).
+    ///
+    /// This is the pid the host kernel knows — the child spawned by
+    /// `ProcessExecutor` — NOT the pid seen inside the private PID
+    /// namespace, where the first process is always 1.
+    ///
+    /// Callers that need to signal the process (kills, orphan sweeps) must
+    /// use this, not a pid read from inside the namespace.
+    pub fn pid(&self) -> Option<i32> {
+        self.pid.map(|p| p.as_raw())
+    }
+
     /// Get the resolved privilege mode
     pub fn privilege_mode(&self) -> ResolvedMode {
         self.resolved_mode
@@ -705,10 +717,10 @@ mod tests {
     fn sandbox_get_resource_usage_without_cgroup_returns_zeros() {
         let (_tmp, config) = config_with_temp_root("no-cgroup");
         let sandbox = Sandbox::new(config).unwrap();
-        // In unprivileged mode without cgroups, returns (0, 0) instead of error
+        // In unprivileged mode without cgroups, usage is not measurable
         let result = sandbox.get_resource_usage();
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), (0, 0));
+        assert_eq!(result.unwrap(), None);
     }
 
     #[test]
