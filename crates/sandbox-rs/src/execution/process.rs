@@ -147,6 +147,12 @@ pub struct ProcessResult {
     pub signal: Option<i32>,
     /// Execution time in milliseconds
     pub exec_time_ms: u64,
+    /// Peak resident memory of the child, in bytes (rusage.ru_maxrss, which
+    /// Linux reports in KiB, times 1024). `None` when the wait could not
+    /// report it.
+    pub memory_peak: Option<u64>,
+    /// CPU time the child consumed (user + system), in microseconds.
+    pub cpu_time_us: Option<u64>,
 }
 
 /// Process executor
@@ -336,7 +342,8 @@ impl ProcessExecutor {
         )?;
 
         let start = std::time::Instant::now();
-        let (status, signal) = wait_for_child_detailed(child_pid)?;
+        let (status, signal, memory_peak, cpu_time_us) =
+            wait_for_child_with_rusage(child_pid)?;
         let exec_time_ms = start.elapsed().as_millis() as u64;
 
         Ok(ProcessResult {
@@ -344,6 +351,8 @@ impl ProcessExecutor {
             exit_status: status,
             signal,
             exec_time_ms,
+            memory_peak,
+            cpu_time_us,
         })
     }
 
@@ -405,9 +414,10 @@ impl ProcessExecutor {
             SandboxError::Io(std::io::Error::other(format!("spawn reader failed: {}", e)))
         })?;
 
-        thread::spawn(move || match wait_for_child_detailed(child_pid) {
-            Ok((exit_code, signal)) => {
-                let _ = stream_writer.send_exit(exit_code, signal);
+        thread::spawn(move || match wait_for_child_with_rusage(child_pid) {
+            Ok((exit_code, signal, memory_peak, cpu_time_us)) => {
+                let _ = stream_writer
+                    .send_exit(exit_code, signal, memory_peak, cpu_time_us);
             }
             Err(e) => {
                 // A wait failure is NOT "the command exited 1": it means the
@@ -416,7 +426,7 @@ impl ProcessExecutor {
                 // Report the distinguished no-status sentinel (-1) and log
                 // the cause instead of masking the failure as exit 1.
                 eprintln!("[sandbox-rs] waitpid failed after exec: {}", e);
-                let _ = stream_writer.send_exit(-1, None);
+                let _ = stream_writer.send_exit(-1, None, None, None);
             }
         });
 
@@ -425,6 +435,8 @@ impl ProcessExecutor {
             exit_status: 0,
             signal: None,
             exec_time_ms: 0,
+            memory_peak: None,
+            cpu_time_us: None,
         };
 
         Ok((process_result, Some(process_stream)))
@@ -618,6 +630,65 @@ fn wait_for_child(pid: Pid) -> Result<i32> {
     wait_for_child_detailed(pid).map(|(code, _signal)| code)
 }
 
+/// Turn wait4's rusage into (memory_peak_bytes, cpu_time_us).
+///
+/// Linux reports ru_maxrss in kilobytes; ru_utime / ru_stime are timevals.
+/// This is the only measurement available without a cgroup: production
+/// mounts /sys/fs/cgroup read-only, so sandbox-rs never gets one and
+/// `Sandbox::get_resource_usage` returns None there.
+fn rusage_metrics(ru: &libc::rusage) -> (Option<u64>, Option<u64>) {
+    let memory_peak = if ru.ru_maxrss > 0 {
+        Some((ru.ru_maxrss as u64).saturating_mul(1024))
+    } else {
+        None
+    };
+    let to_us = |tv: &libc::timeval| -> u64 {
+        (tv.tv_sec.max(0) as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(tv.tv_usec.max(0) as u64)
+    };
+    let cpu = to_us(&ru.ru_utime).saturating_add(to_us(&ru.ru_stime));
+    let cpu_time_us = if cpu > 0 { Some(cpu) } else { None };
+    (memory_peak, cpu_time_us)
+}
+
+/// Wait for the child and collect its rusage.
+///
+/// wait4 is the only syscall that hands back rusage: after the child is
+/// reaped there is no /proc entry left to read, and with the cgroup
+/// filesystem read-only this is the one source of memory/CPU numbers.
+/// Same semantics as wait_for_child_detailed otherwise (128+signal for a
+/// signalled child, Err only when the status is genuinely unknown).
+fn wait_for_child_with_rusage(
+    pid: Pid,
+) -> Result<(i32, Option<i32>, Option<u64>, Option<u64>)> {
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `ru` is a plain out-parameter filled by the kernel on success.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: pid is a live child of this process; both out-pointers are
+        // valid for the duration of the call.
+        let rc = unsafe { libc::wait4(pid.as_raw(), &mut status, 0, &mut ru) };
+        if rc < 0 {
+            let err = nix::errno::Errno::last();
+            if err == nix::errno::Errno::EINTR {
+                continue;
+            }
+            return Err(SandboxError::Syscall(format!("waitpid failed: {}", err)));
+        }
+        if libc::WIFEXITED(status) {
+            let (mem, cpu) = rusage_metrics(&ru);
+            return Ok((libc::WEXITSTATUS(status), None, mem, cpu));
+        }
+        if libc::WIFSIGNALED(status) {
+            let sig = libc::WTERMSIG(status);
+            let (mem, cpu) = rusage_metrics(&ru);
+            return Ok((128 + sig, Some(sig), mem, cpu));
+        }
+        // stopped / continued — keep waiting
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +733,8 @@ mod tests {
             exit_status: 0,
             signal: None,
             exec_time_ms: 100,
+            memory_peak: None,
+            cpu_time_us: None,
         };
 
         assert_eq!(result.pid, Pid::from_raw(123));
@@ -677,6 +750,8 @@ mod tests {
             exit_status: 0,
             signal: Some(9),
             exec_time_ms: 50,
+            memory_peak: None,
+            cpu_time_us: None,
         };
 
         assert!(result.signal.is_some());
