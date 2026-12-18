@@ -481,8 +481,12 @@ impl Sandbox {
             signal: process_result.signal,
             timed_out: false,
             oom,
-            memory_peak: resource_usage.map(|(m, _)| m),
-            cpu_time_us: resource_usage.map(|(_, c)| c),
+            memory_peak: resource_usage
+                .map(|(m, _)| m)
+                .or(process_result.memory_peak),
+            cpu_time_us: resource_usage
+                .map(|(_, c)| c)
+                .or(process_result.cpu_time_us),
             wall_time_ms,
         })
     }
@@ -526,8 +530,12 @@ impl Sandbox {
             signal: process_result.signal,
             timed_out: false,
             oom,
-            memory_peak: resource_usage.map(|(m, _)| m),
-            cpu_time_us: resource_usage.map(|(_, c)| c),
+            memory_peak: resource_usage
+                .map(|(m, _)| m)
+                .or(process_result.memory_peak),
+            cpu_time_us: resource_usage
+                .map(|(_, c)| c)
+                .or(process_result.cpu_time_us),
             wall_time_ms,
         };
 

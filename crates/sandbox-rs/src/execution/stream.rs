@@ -14,7 +14,16 @@ pub enum StreamChunk {
     /// Data from stderr
     Stderr(String),
     /// Process has exited
-    Exit { exit_code: i32, signal: Option<i32> },
+    Exit {
+        exit_code: i32,
+        signal: Option<i32>,
+        /// Peak resident memory of the child in bytes, from wait4's rusage.
+        /// `None` when the wait could not report it.
+        memory_peak: Option<u64>,
+        /// Child CPU time (user + system) in microseconds, from wait4's
+        /// rusage.
+        cpu_time_us: Option<u64>,
+    },
 }
 
 /// Handle for receiving process output streams
@@ -98,9 +107,20 @@ impl ProcessStreamWriter {
     }
 
     /// Send exit status
-    pub fn send_exit(&self, exit_code: i32, signal: Option<i32>) -> Result<()> {
+    pub fn send_exit(
+        &self,
+        exit_code: i32,
+        signal: Option<i32>,
+        memory_peak: Option<u64>,
+        cpu_time_us: Option<u64>,
+    ) -> Result<()> {
         self.tx
-            .send(StreamChunk::Exit { exit_code, signal })
+            .send(StreamChunk::Exit {
+                exit_code,
+                signal,
+                memory_peak,
+                cpu_time_us,
+            })
             .map_err(|_| SandboxError::Io(std::io::Error::other("failed to send exit chunk")))
     }
 }

@@ -38,7 +38,7 @@ fn main() -> sandbox_rs::Result<()> {
             StreamChunk::Stderr(line) => {
                 eprintln!("[STDERR] {}", line);
             }
-            StreamChunk::Exit { exit_code, signal } => {
+            StreamChunk::Exit { exit_code, signal, .. } => {
                 println!("\nProcess exited with code: {}", exit_code);
                 if let Some(sig) = signal {
                     println!("Killed by signal: {}", sig);
