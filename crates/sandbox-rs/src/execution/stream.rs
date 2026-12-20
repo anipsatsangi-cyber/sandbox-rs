@@ -13,6 +13,9 @@ pub enum StreamChunk {
     Stdout(String),
     /// Data from stderr
     Stderr(String),
+    /// The wall-clock timeout elapsed and the process tree was SIGKILLed.
+    /// Always sent immediately before the final `Exit`.
+    TimedOut,
     /// Process has exited
     Exit {
         exit_code: i32,
@@ -104,6 +107,13 @@ impl ProcessStreamWriter {
         self.tx
             .send(StreamChunk::Stderr(data))
             .map_err(|_| SandboxError::Io(std::io::Error::other("failed to send stderr chunk")))
+    }
+
+    /// Announce that the timeout killed the process tree.
+    pub fn send_timed_out(&self) -> Result<()> {
+        self.tx
+            .send(StreamChunk::TimedOut)
+            .map_err(|_| SandboxError::Io(std::io::Error::other("failed to send timeout chunk")))
     }
 
     /// Send exit status

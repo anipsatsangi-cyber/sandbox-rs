@@ -49,9 +49,12 @@ fn main() -> sandbox_rs::Result<()> {
                 stderr_count += 1;
                 eprintln!("  [ERR #{}] {}", stderr_count, line);
             }
+            StreamChunk::TimedOut => {
+                println!("Process timed out — tree killed");
+            }
             StreamChunk::Exit {
                 exit_code,
-                signal: _,
+                ..
             } => {
                 println!("Process finished with exit code: {}", exit_code);
                 final_exit_code = exit_code;
