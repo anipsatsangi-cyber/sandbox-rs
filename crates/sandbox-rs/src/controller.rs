@@ -2,12 +2,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
-use sandbox_cgroup::cgroup::{Cgroup, CgroupConfig};
+use sandbox_cgroup::cgroup::{Cgroup, CgroupConfig, SharedCgroup};
 use sandbox_cgroup::rlimit::RlimitConfig;
 use sandbox_core::capabilities::SystemCapabilities;
 use sandbox_core::privilege::{PrivilegeMode, ResolvedMode};
@@ -16,7 +17,18 @@ use sandbox_namespace::NamespaceConfig;
 use sandbox_seccomp::{SeccompFilter, SeccompProfile};
 
 use crate::execution::ProcessStream;
-use crate::execution::process::{ProcessConfig, ProcessExecutor};
+use crate::execution::process::{MountSpec, ProcessConfig, ProcessExecutor};
+
+/// Set once when cgroup setup failed for an environmental reason (read-only
+/// Swarm mount, undelegated root, masked mount): later execs skip the doomed
+/// syscalls and the warning stays one line instead of one per command.
+static CGROUP_LIMITS_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Aggregate PID ceiling shared by every concurrent exec tree in one VM.
+/// Per-leaf limits bound one tree; without an aggregate ceiling a set of
+/// long-lived background jobs can still exhaust the guest PID table. Matches
+/// the workload container's own pids.max.
+const EXEC_POOL_MAX_PIDS: u32 = 8192;
 
 /// Sandbox configuration
 #[derive(Debug, Clone)]
@@ -25,6 +37,11 @@ pub struct SandboxConfig {
     pub root: PathBuf,
     /// Memory limit in bytes
     pub memory_limit: Option<u64>,
+    /// Aggregate memory ceiling for ALL per-exec groups in this service,
+    /// enforced by a shared parent cgroup. Per-exec limits alone bound one
+    /// tree each; the pool is what stops two 60 % trees (or a set of
+    /// background jobs) from exhausting guest RAM together.
+    pub exec_pool_memory: Option<u64>,
     /// CPU quota (microseconds)
     pub cpu_quota: Option<u64>,
     /// CPU period (microseconds)
@@ -45,6 +62,9 @@ pub struct SandboxConfig {
     pub host_uid: Option<u32>,
     /// Host GID to map inside user namespace (None = use current process gid)
     pub host_gid: Option<u32>,
+    /// Ordered mount plan applied inside the sandbox's private mount
+    /// namespace, before chroot. Empty = historical behavior.
+    pub mounts: Vec<MountSpec>,
 }
 
 impl Default for SandboxConfig {
@@ -52,6 +72,7 @@ impl Default for SandboxConfig {
         Self {
             root: PathBuf::from("/tmp/sandbox"),
             memory_limit: None,
+            exec_pool_memory: None,
             cpu_quota: None,
             cpu_period: None,
             max_pids: None,
@@ -62,6 +83,7 @@ impl Default for SandboxConfig {
             privilege_mode: PrivilegeMode::Auto,
             host_uid: None,
             host_gid: None,
+            mounts: Vec::new(),
         }
     }
 }
@@ -101,6 +123,10 @@ impl SandboxConfig {
             ));
         }
 
+        for mount in &self.mounts {
+            mount.validate().map_err(SandboxError::InvalidConfig)?;
+        }
+
         if self.namespace_config.enabled_count() == 0 {
             return Err(SandboxError::InvalidConfig(
                 "At least one namespace must be enabled".to_string(),
@@ -130,6 +156,13 @@ impl SandboxBuilder {
     /// Set memory limit
     pub fn memory_limit(mut self, bytes: u64) -> Self {
         self.config.memory_limit = Some(bytes);
+        self
+    }
+
+    /// Set the aggregate memory ceiling for all exec trees of this service.
+    /// Leaves are created inside a shared cgroup so their sum stays bounded.
+    pub fn exec_pool_memory(mut self, bytes: u64) -> Self {
+        self.config.exec_pool_memory = Some(bytes);
         self
     }
 
@@ -203,7 +236,15 @@ impl SandboxBuilder {
         self.config.host_gid = Some(gid);
         self
     }
-    
+
+    /// Set the ordered mount plan applied inside the sandbox's private mount
+    /// namespace before chroot. Targets are sandbox-absolute; a failed mount
+    /// aborts every execution (it never falls back to the unfiltered root).
+    pub fn mounts(mut self, mounts: Vec<MountSpec>) -> Self {
+        self.config.mounts = mounts;
+        self
+    }
+
     /// Build sandbox
     pub fn build(self) -> Result<Sandbox> {
         self.config.validate()?;
@@ -363,7 +404,18 @@ impl Sandbox {
             inherit_env: true,
             use_user_namespace: self.config.namespace_config.user,
             host_uid: self.config.host_uid,
-            host_gid: self.config.host_gid,            
+            host_gid: self.config.host_gid,
+            mounts: self.config.mounts.clone(),
+            // Setup ran before build_process_config in run()/run_with_stream();
+            // None here means the cgroup could not be created (read-only or
+            // undelegated mount), and limits stay a deployment concern.
+            cgroup_path: self
+                .cgroup
+                .as_ref()
+                .map(|cg| cg.path().to_string_lossy().into_owned()),
+            // Enforced by the executor's watchdog: the deadline kills the
+            // process tree, it does not merely stop the wait.
+            timeout: self.config.timeout,
         }
     }
 
@@ -381,41 +433,91 @@ impl Sandbox {
         }
     }
 
-    /// Setup cgroup for privileged mode, returns memory/cpu usage reader
-    /// Setup cgroup for privileged mode, returns memory/cpu usage reader
+    /// Setup cgroup for privileged mode (memory/pids backstops). Limits are
+    /// best-effort: an unusable cgroup mount degrades to no limits, never to
+    /// a failed exec.
     fn setup_cgroup(&mut self) -> Result<()> {
         if self.resolved_mode.is_unprivileged() {
             return Ok(());
         }
- 
+
+        // No limits requested: skip cgroup creation entirely. This is the
+        // service's retry after a limited build failed and OCAI_EXEC_LIMITS
+        // =off. Creating a cgroup here would re-hit the same failure and
+        // turn a retry that must succeed into a failed exec.
+        if self.config.memory_limit.is_none()
+            && self.config.cpu_quota.is_none()
+            && self.config.max_pids.is_none()
+        {
+            return Ok(());
+        }
+
+        // The cgroup mount is a deployment property: Docker Swarm mounts it
+        // read-only, some roots are not delegated, some environments mask
+        // it. Limits are a defense-in-depth backstop, never a prerequisite
+        // for running user code — failing every exec because the mount is
+        // unusable turns a degraded environment into a dead one. Warn once,
+        // then run without limits; the container-level bound and the host
+        // watchdog still apply.
+        if CGROUP_LIMITS_UNAVAILABLE.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
         let cgroup_name = format!("sandbox-{}", self.config.id);
-        let cgroup = match Cgroup::new(&cgroup_name, Pid::from_raw(std::process::id() as i32)) {
+        let pid = Pid::from_raw(std::process::id() as i32);
+        // Every leaf lives inside one shared pool. Leaves created directly
+        // under the cgroup root are siblings of the service's container
+        // cgroup, so nothing bounds their SUM: two trees at the per-exec
+        // ceiling (or a handful of background jobs) can exhaust guest RAM
+        // together and hand victim selection to the kernel OOM killer. The
+        // pool carries the aggregate memory/PID ceilings.
+        let leaf = match self.config.exec_pool_memory {
+            Some(pool) => SharedCgroup::ensure(
+                "ocai-exec",
+                &CgroupConfig {
+                    memory_limit: Some(pool),
+                    // Same swap rationale as the leaf ceiling below: an
+                    // over-limit tree must die, not swap the VM.
+                    swap_max: Some(0),
+                    cpu_quota: None,
+                    cpu_period: None,
+                    max_pids: Some(EXEC_POOL_MAX_PIDS),
+                    cpu_weight: None,
+                    // Never on the pool: oom.group here would let one exec's
+                    // bomb kill every other exec sharing it.
+                    oom_group: None,
+                },
+            )
+            .and_then(|shared| shared.create_child(&cgroup_name, pid)),
+            None => Cgroup::new(&cgroup_name, pid),
+        };
+        let cgroup = match leaf {
             Ok(cg) => cg,
             Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("Read-only file system") || msg.contains("os error 30") {
-                    // Docker Swarm cgroup2 is read-only.
-                    // Container-level limits are already enforced by Docker.
-                    return Ok(());
-                }
-                return Err(e);
+                CGROUP_LIMITS_UNAVAILABLE.store(true, Ordering::Relaxed);
+                eprintln!("exec cgroup limits unavailable — running without them: {e}");
+                return Ok(());
             }
         };
  
         let cgroup_config = CgroupConfig {
             memory_limit: self.config.memory_limit,
+            // Swap stays a kernel/system reserve: an over-limit exec tree
+            // must die (OOM) rather than swap the whole VM into a livelock.
+            swap_max: Some(0),
             cpu_quota: self.config.cpu_quota,
             cpu_period: self.config.cpu_period,
             max_pids: self.config.max_pids,
             cpu_weight: None,
+            // Kill the whole exec tree together when the leaf OOMs; one
+            // surviving task would keep allocating and starve the VM.
+            oom_group: Some(true),
         };
  
         if let Err(e) = cgroup.apply_config(&cgroup_config) {
-            let msg = e.to_string();
-            if msg.contains("Read-only file system") || msg.contains("os error 30") {
-                return Ok(());
-            }
-            return Err(e);
+            CGROUP_LIMITS_UNAVAILABLE.store(true, Ordering::Relaxed);
+            eprintln!("exec cgroup limits unavailable — running without them: {e}");
+            return Ok(());
         }
  
         self.cgroup = Some(cgroup);
@@ -467,7 +569,9 @@ impl Sandbox {
         let process_result =
             ProcessExecutor::execute(process_config, self.config.namespace_config.clone())?;
 
-        self.pid = Some(process_result.pid);
+        // The child has been waited for; clearing the pid keeps `Drop` (and
+        // `kill`) from signalling a pid the kernel may already have reused.
+        self.pid = None;
 
         let wall_time_ms = self.start_time.unwrap().elapsed().as_millis() as u64;
         let resource_usage = self.get_resource_usage().ok().flatten();
@@ -479,7 +583,7 @@ impl Sandbox {
         Ok(SandboxResult {
             exit_code: process_result.exit_status,
             signal: process_result.signal,
-            timed_out: false,
+            timed_out: process_result.timed_out,
             oom,
             memory_peak: resource_usage
                 .map(|(m, _)| m)
@@ -493,6 +597,10 @@ impl Sandbox {
 
     /// Run program with streaming output.
     /// Returns (ProcessHandle, ProcessStream) - the handle provides the actual exit status.
+    ///
+    /// The handle keeps the child pid armed for drop-time cleanup; once the
+    /// stream ends its waiter thread has reaped the child, so consumers call
+    /// [`Sandbox::disarm`] to keep `Drop` from signalling a reused pid.
     pub fn run_with_stream(
         &mut self,
         program: &str,
@@ -552,6 +660,14 @@ impl Sandbox {
             self.pid = None;
         }
         Ok(())
+    }
+
+    /// Disarm the drop-time kill once a streamed child has been reaped by
+    /// its waiter thread. Without this, `Drop` would SIGKILL a pid that the
+    /// kernel may already have handed to another process. Streaming
+    /// consumers call it after the stream ends.
+    pub fn disarm(&mut self) {
+        self.pid = None;
     }
 
     /// Get resource usage
