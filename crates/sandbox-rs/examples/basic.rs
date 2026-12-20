@@ -33,8 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[*] Execution result:");
     println!("Exit code: {}", result.exit_code);
     println!("Wall time: {} ms", result.wall_time_ms);
-    println!("Memory peak: {} bytes", result.memory_peak);
-    println!("CPU time: {} μs", result.cpu_time_us);
+    println!("Memory peak: {:?} bytes", result.memory_peak);
+    println!("CPU time: {:?} \u03bcs", result.cpu_time_us);
     println!("Timed out: {}\n", result.timed_out);
 
     Ok(())

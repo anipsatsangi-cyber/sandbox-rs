@@ -27,7 +27,7 @@
 //!         .build()?;
 //!
 //!     let result = sandbox.run("/bin/echo", &["hello world"])?;
-//!     println!("exit={} mem={}B cpu={}μs", result.exit_code, result.memory_peak, result.cpu_time_us);
+//!     println!("exit={} mem={}B cpu={}\u03bcs", result.exit_code, result.memory_peak, result.cpu_time_us);
 //!     Ok(())
 //! }
 //! ```
@@ -48,7 +48,9 @@ pub use sandbox_namespace::{NamespaceConfig, NamespaceType};
 pub use sandbox_seccomp::{SeccompBpf, SeccompFilter, SeccompProfile};
 
 pub use controller::{Sandbox, SandboxBuilder, SandboxConfig, SandboxResult};
-pub use execution::{ProcessConfig, ProcessResult, ProcessStream, StreamChunk};
+pub use execution::{
+    MountSource, MountSpec, ProcessConfig, ProcessResult, ProcessStream, StreamChunk,
+};
 pub use monitoring::{ProcessMonitor, ProcessState, ProcessStats};
 
 /// Alias for backwards compatibility

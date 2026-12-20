@@ -38,6 +38,9 @@ fn main() -> sandbox_rs::Result<()> {
             StreamChunk::Stderr(line) => {
                 eprintln!("[STDERR] {}", line);
             }
+            StreamChunk::TimedOut => {
+                println!("Process timed out — tree killed");
+            }
             StreamChunk::Exit { exit_code, signal, .. } => {
                 println!("\nProcess exited with code: {}", exit_code);
                 if let Some(sig) = signal {
@@ -57,7 +60,7 @@ fn main() -> sandbox_rs::Result<()> {
     println!("\nExecution stats:");
     println!("  Exit code: {}", result.exit_code);
     println!("  Wall time: {} ms", result.wall_time_ms);
-    println!("  Memory peak: {} bytes", result.memory_peak);
+    println!("  Memory peak: {:?} bytes", result.memory_peak);
 
     // Check for seccomp errors and return error if found
     result.check_seccomp_error()?;
