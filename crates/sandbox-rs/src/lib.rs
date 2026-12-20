@@ -27,7 +27,7 @@
 //!         .build()?;
 //!
 //!     let result = sandbox.run("/bin/echo", &["hello world"])?;
-//!     println!("exit={} mem={}B cpu={}\u03bcs", result.exit_code, result.memory_peak, result.cpu_time_us);
+//!     println!("exit={} mem={}B cpu={}μs", result.exit_code, result.memory_peak, result.cpu_time_us);
 //!     Ok(())
 //! }
 //! ```
