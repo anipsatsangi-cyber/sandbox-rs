@@ -2,10 +2,18 @@
 
 use crate::profile::{SeccompFilter, SeccompProfile};
 use crate::syscall_table::get_syscall_number_from_name;
+#[cfg(target_arch = "aarch64")]
+use crate::syscall_table::is_x86_only;
 use sandbox_core::{Result, SandboxError};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter as SeccompilerFilter, apply_filter};
 use std::collections::BTreeMap;
 use std::convert::TryInto;
+
+/// On x86_64 every name in this crate's tables is a real syscall.
+#[cfg(target_arch = "x86_64")]
+fn is_x86_only(_name: &str) -> bool {
+    false
+}
 
 /// Seccomp BPF filter compiler and loader
 pub struct SeccompBpf;
@@ -37,6 +45,7 @@ impl SeccompBpf {
                     Some(num) => {
                         rules.entry(num).or_default();
                     }
+                    None if is_x86_only(syscall_name) => {}
                     None => {
                         return Err(SandboxError::Seccomp(format!(
                             "Unknown syscall to block: '{}'. This syscall is not supported on this architecture.",
@@ -55,6 +64,7 @@ impl SeccompBpf {
                     Some(num) => {
                         rules.entry(num).or_default();
                     }
+                    None if is_x86_only(syscall_name) => {}
                     None => {
                         return Err(SandboxError::Seccomp(format!(
                             "Unknown syscall to allow: '{}'. This syscall is not supported on this architecture.",
@@ -81,7 +91,7 @@ impl SeccompBpf {
             rules,
             mismatch_action,
             match_action,
-            seccompiler::TargetArch::x86_64,
+            target_arch(),
         )
         .map_err(|e| SandboxError::Seccomp(format!("Failed to create filter: {}", e)))?;
 
@@ -112,6 +122,16 @@ impl SeccompBpf {
 
         Ok(())
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn target_arch() -> seccompiler::TargetArch {
+    seccompiler::TargetArch::x86_64
+}
+
+#[cfg(target_arch = "aarch64")]
+fn target_arch() -> seccompiler::TargetArch {
+    seccompiler::TargetArch::aarch64
 }
 
 #[cfg(test)]
@@ -170,7 +190,7 @@ mod tests {
             let filter = SeccompFilter::from_profile(profile);
             for syscall in filter.allowed_syscalls() {
                 assert!(
-                    get_syscall_number_from_name(syscall).is_some(),
+                    get_syscall_number_from_name(syscall).is_some() || is_x86_only(syscall),
                     "missing number for syscall '{}'",
                     syscall
                 );
