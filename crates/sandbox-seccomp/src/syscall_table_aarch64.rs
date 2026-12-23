@@ -16,6 +16,11 @@
 //! reported by `is_x86_only` so the BPF builder drops it instead of failing
 //! the filter compile on aarch64.
 
+// libc 0.2.180 does not define these for aarch64 even though the asm-generic
+// kernel table has them (`__NR_renameat = 38`, `__NR3264_sendfile = 71`).
+const SYS_AARCH64_RENAMEAT: i64 = 38;
+const SYS_AARCH64_SENDFILE: i64 = 71;
+
 /// x86_64-only syscall names with no aarch64 equivalent.
 pub fn is_x86_only(name: &str) -> bool {
     matches!(
@@ -101,7 +106,7 @@ pub fn get_syscall_number_from_name(name: &str) -> Option<i64> {
         "mkdirat" => Some(libc::SYS_mkdirat),
         "mknodat" => Some(libc::SYS_mknodat),
         "unlinkat" => Some(libc::SYS_unlinkat),
-        "renameat" => Some(libc::SYS_renameat),
+        "renameat" => Some(SYS_AARCH64_RENAMEAT),
         "renameat2" => Some(libc::SYS_renameat2),
         "linkat" => Some(libc::SYS_linkat),
         "symlinkat" => Some(libc::SYS_symlinkat),
@@ -113,7 +118,7 @@ pub fn get_syscall_number_from_name(name: &str) -> Option<i64> {
         "truncate" => Some(libc::SYS_truncate),
         "ftruncate" => Some(libc::SYS_ftruncate),
         "fallocate" => Some(libc::SYS_fallocate),
-        "sendfile" => Some(libc::SYS_sendfile),
+        "sendfile" => Some(SYS_AARCH64_SENDFILE),
         "splice" => Some(libc::SYS_splice),
         "tee" => Some(libc::SYS_tee),
         "vmsplice" => Some(libc::SYS_vmsplice),
@@ -245,7 +250,7 @@ pub fn get_syscall_number_from_name(name: &str) -> Option<i64> {
         "mknod" => Some(libc::SYS_mknodat),
         "rmdir" => Some(libc::SYS_unlinkat),
         "unlink" => Some(libc::SYS_unlinkat),
-        "rename" => Some(libc::SYS_renameat),
+        "rename" => Some(SYS_AARCH64_RENAMEAT),
         "link" => Some(libc::SYS_linkat),
         "symlink" => Some(libc::SYS_symlinkat),
         "chmod" => Some(libc::SYS_fchmodat),
