@@ -894,7 +894,7 @@ fn apply_mounts(chroot_path: &str, mounts: &[MountSpec]) -> std::result::Result<
     result
 }
 
-/// `No timeout` sentinel used by the service for background jobs. A year is
+/// "No timeout" sentinel used by the service for background jobs. A year is
 /// beyond any real limit; arming a watchdog for it would only park a thread
 /// for the VM's lifetime.
 const UNBOUNDED_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
@@ -1140,7 +1140,7 @@ mod tests {
         assert_eq!(result.pid, Pid::from_raw(123));
         assert_eq!(result.exit_status, 0);
         assert!(result.signal.is_none());
-        assert_eq!(result.exit_time_ms, 100);
+        assert_eq!(result.exec_time_ms, 100);
     }
 
     #[test]
