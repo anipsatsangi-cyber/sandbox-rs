@@ -503,10 +503,10 @@ impl ProcessExecutor {
         let tx1 = stream_writer.tx.clone();
         let tx2 = stream_writer.tx.clone();
 
-        spawn_fd_reader(stdout_read.into_raw_fd(), false, tx1).map_err(|e| {
+        let stdout_reader = spawn_fd_reader(stdout_read.into_raw_fd(), false, tx1).map_err(|e| {
             SandboxError::Io(std::io::Error::other(format!("spawn reader failed: {}", e)))
         })?;
-        spawn_fd_reader(stderr_read.into_raw_fd(), true, tx2).map_err(|e| {
+        let stderr_reader = spawn_fd_reader(stderr_read.into_raw_fd(), true, tx2).map_err(|e| {
             SandboxError::Io(std::io::Error::other(format!("spawn reader failed: {}", e)))
         })?;
 
@@ -515,7 +515,15 @@ impl ProcessExecutor {
         // the process alone.
         let timed_out = arm_timeout_guard(child_pid, timeout);
         let exit_timed_out = timed_out.clone();
-        thread::spawn(move || match wait_for_child_with_rusage(child_pid) {
+        thread::spawn(move || {
+            let waited = wait_for_child_with_rusage(child_pid);
+            // Readers must drain before the Exit chunk: send_exit is the
+            // consumer's stop signal, so anything still in the pipe would be
+            // lost if it raced ahead of them. They exit on EOF, i.e. once the
+            // child and its descendants closed the write ends.
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            match waited {
             Ok((exit_code, signal, memory_peak, cpu_time_us)) => {
                 if exit_timed_out.load(Ordering::SeqCst) {
                     let _ = stream_writer.send_timed_out();
@@ -531,6 +539,7 @@ impl ProcessExecutor {
                 // the cause instead of masking the failure as exit 1.
                 eprintln!("[sandbox-rs] waitpid failed after exec: {}", e);
                 let _ = stream_writer.send_exit(-1, None, None, None);
+            }
             }
         });
 
@@ -885,7 +894,7 @@ fn apply_mounts(chroot_path: &str, mounts: &[MountSpec]) -> std::result::Result<
     result
 }
 
-/// "No timeout" sentinel used by the service for background jobs. A year is
+/// `No timeout` sentinel used by the service for background jobs. A year is
 /// beyond any real limit; arming a watchdog for it would only park a thread
 /// for the VM's lifetime.
 const UNBOUNDED_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
@@ -1131,7 +1140,7 @@ mod tests {
         assert_eq!(result.pid, Pid::from_raw(123));
         assert_eq!(result.exit_status, 0);
         assert!(result.signal.is_none());
-        assert_eq!(result.exec_time_ms, 100);
+        assert_eq!(result.exit_time_ms, 100);
     }
 
     #[test]
